@@ -3,7 +3,7 @@ name = "xmip-core-contract-avro"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-contract-avro"
+repository = "https://github.com/xmip-io/xmip-core-contract-avro"
 description = "Apache Avro content contract: a sound object container file always, every datum decoded against the schema it carries; of a bound named type when a Location names one. A xmip-core-contract technology."
 publish.workspace = true
 
