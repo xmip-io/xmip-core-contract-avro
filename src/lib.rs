@@ -247,14 +247,8 @@ mod tests {
     #[test]
     fn avro_declares_its_settings_and_reads_through_them() {
         use declaration::SETTINGS;
-        use xcore::settings::Applies;
-        assert!(SETTINGS.problems().is_empty(), "{:?}", SETTINGS.problems());
-        let given = |name: &str, value: &str| {
-            (
-                name.to_string(),
-                xcore::settings::Given::Text(value.to_string()),
-            )
-        };
+        use xcore::settings::{Applies, given};
+        SETTINGS.assert_sound();
         assert!(AvroFactory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = AvroFactory
             .open(Applies::Receive, &[given("reference", "com.example.Order")])
