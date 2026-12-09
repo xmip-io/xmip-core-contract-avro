@@ -43,6 +43,7 @@ use xcore::settings::Settings;
 
 /// The Avro contract, bare or bound to a named type.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Avro {
     descriptor: ContractDescriptor,
     full_name: Option<String>,
@@ -54,7 +55,7 @@ impl Avro {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("avro"),
+            descriptor: descriptor("avro".to_string()),
             full_name: None,
         }
     }
@@ -63,7 +64,7 @@ impl Avro {
     #[must_use]
     pub fn of(full_name: &str) -> Self {
         Self {
-            descriptor: descriptor(&format!("avro:{full_name}")),
+            descriptor: descriptor(format!("avro:{full_name}")),
             full_name: Some(full_name.to_string()),
         }
     }
@@ -83,9 +84,9 @@ impl Default for Avro {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/avro".to_string(),
     }
@@ -98,11 +99,14 @@ impl Contract for Avro {
     }
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        if stream.media_type().is_some_and(|m| {
-            let base = m.split(';').next().unwrap_or("").trim();
-            base.eq_ignore_ascii_case("application/avro")
-                || base.eq_ignore_ascii_case("avro/binary")
-        }) {
+        if stream
+            .media_type()
+            .map(contract::media::essence)
+            .is_some_and(|essence| {
+                essence.eq_ignore_ascii_case("application/avro")
+                    || essence.eq_ignore_ascii_case("avro/binary")
+            })
+        {
             return Ok(true);
         }
         Ok(stream.load()?.starts_with(&container::MAGIC))
@@ -128,6 +132,7 @@ impl Contract for Avro {
 /// contract, anything else the full name of the record every container
 /// must carry, `com.example.Order`.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct AvroFactory;
 
 #[cfg(feature = "default")]
@@ -149,9 +154,9 @@ impl ContractFactory for AvroFactory {
             .split('.')
             .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
         if !sound {
-            return Err(ContractError {
-                message: format!("{reference:?} is not a full name, dotted names of a type"),
-            });
+            return Err(ContractError::new(format!(
+                "{reference:?} is not a full name, dotted names of a type"
+            )));
         }
         Ok(Box::new(Avro::of(reference)))
     }
@@ -179,34 +184,39 @@ mod tests {
     #[test]
     fn a_sound_container_holds_bare_and_bound() {
         let bare = Avro::new();
-        assert!(bare.identify(&stream(probe(), None)).expect("identify"));
+        assert!(
+            bare.identify(&stream(probe(), None))
+                .expect("a container should be looked at")
+        );
         assert!(
             bare.identify(&stream(vec![], Some("avro/binary")))
-                .expect("identify")
+                .expect("a typed Stream should be looked at")
         );
         assert!(
             !bare
                 .identify(&stream(b"{}".to_vec(), None))
-                .expect("identify")
+                .expect("JSON should be looked at")
         );
         assert!(
             bare.validate(&stream(probe(), None))
-                .expect("validate")
+                .expect("a container should be judged")
                 .valid
         );
-        let bound = AvroFactory.load("xmip.Probe").expect("load");
+        let bound = AvroFactory
+            .load("xmip.Probe")
+            .expect("a full name should load");
         assert_eq!(bound.descriptor().id.0, "avro:xmip.Probe");
         assert!(
             bound
                 .validate(&stream(probe(), None))
-                .expect("validate")
+                .expect("a container should be judged")
                 .valid
         );
         assert!(Avro::of("xmip.Probe").is_bound());
         assert!(
             !AvroFactory
                 .load("")
-                .expect("bare")
+                .expect("an empty reference should load the bare contract")
                 .descriptor()
                 .id
                 .0
@@ -217,7 +227,9 @@ mod tests {
     #[test]
     fn a_type_that_is_not_the_contract_is_named() {
         let bound = Avro::of("com.example.Order");
-        let result = bound.validate(&stream(probe(), None)).expect("validate");
+        let result = bound
+            .validate(&stream(probe(), None))
+            .expect("a container should be judged");
         assert!(!result.valid);
         assert_eq!(result.issues[0].code, "named-type");
         assert_eq!(
@@ -235,12 +247,12 @@ mod tests {
         broken[last] = 0;
         let result = Avro::new()
             .validate(&stream(broken, None))
-            .expect("validate");
+            .expect("a broken container should be judged");
         assert!(!result.valid);
         assert_eq!(result.issues[0].code, "malformed");
         let result = Avro::new()
             .validate(&stream(b"not avro".to_vec(), None))
-            .expect("validate");
+            .expect("bytes that are not Avro should be judged");
         assert_eq!(result.issues[0].path.as_deref(), Some("header"));
     }
 
@@ -252,12 +264,12 @@ mod tests {
         assert!(AvroFactory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = AvroFactory
             .open(Applies::Receive, &[given("reference", "com.example.Order")])
-            .expect("bound");
+            .expect("a reference should open the bound contract");
         assert!(bound.descriptor().id.0.contains("avro:com.example.Order"));
         let refused = AvroFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

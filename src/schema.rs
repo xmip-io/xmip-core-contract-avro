@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use contract::ContractError;
 use serde_json::Value;
 
 /// One schema node.
@@ -66,8 +67,9 @@ impl Parsed {
     /// # Errors
     /// Not JSON, or JSON that is not a schema: an unknown type name, a record
     /// without fields, a union inside a union.
-    pub fn parse(json: &str) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    pub fn parse(json: &str) -> Result<Self, ContractError> {
+        let value: Value = serde_json::from_str(json)
+            .map_err(|error| ContractError::new(format!("not JSON: {error}")))?;
         let mut named = HashMap::new();
         let root = node(&value, None, &mut named)?;
         Ok(Self { root, named })
@@ -77,12 +79,11 @@ impl Parsed {
     ///
     /// # Errors
     /// A reference to a name the schema never declared.
-    pub fn resolve<'a>(&'a self, schema: &'a Schema) -> Result<&'a Schema, String> {
+    pub fn resolve<'a>(&'a self, schema: &'a Schema) -> Result<&'a Schema, ContractError> {
         match schema {
-            Schema::Reference(name) => self
-                .named
-                .get(name)
-                .ok_or_else(|| format!("{name:?} is referred to and never declared")),
+            Schema::Reference(name) => self.named.get(name).ok_or_else(|| {
+                ContractError::new(format!("{name:?} is referred to and never declared"))
+            }),
             other => Ok(other),
         }
     }
@@ -92,7 +93,7 @@ fn node(
     value: &Value,
     namespace: Option<&str>,
     named: &mut HashMap<String, Schema>,
-) -> Result<Schema, String> {
+) -> Result<Schema, ContractError> {
     match value {
         Value::String(name) => primitive_or_reference(name, namespace, named),
         Value::Array(branches) => {
@@ -100,7 +101,7 @@ fn node(
             for branch in branches {
                 let schema = node(branch, namespace, named)?;
                 if matches!(schema, Schema::Union(_)) {
-                    return Err("a union inside a union".to_string());
+                    return Err(ContractError::new("a union inside a union"));
                 }
                 schemas.push(schema);
             }
@@ -109,7 +110,7 @@ fn node(
         Value::Object(object) => {
             let kind = object
                 .get("type")
-                .ok_or_else(|| "a schema object without a type".to_string())?;
+                .ok_or_else(|| ContractError::new("a schema object without a type"))?;
             let Value::String(kind) = kind else {
                 return node(kind, namespace, named);
             };
@@ -120,36 +121,37 @@ fn node(
                     let symbols = object
                         .get("symbols")
                         .and_then(Value::as_array)
-                        .ok_or_else(|| format!("enum {name} without symbols"))?
+                        .ok_or_else(|| ContractError::new(format!("enum {name} without symbols")))?
                         .len();
                     Ok(declare(Schema::Enum { name, symbols }, named))
                 }
                 "fixed" => {
                     let name = full_name(object, namespace)?;
-                    let size = object
-                        .get("size")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| format!("fixed {name} without a size"))?;
-                    let size =
-                        usize::try_from(size).map_err(|_| "a fixed too large".to_string())?;
+                    let size = object.get("size").and_then(Value::as_u64).ok_or_else(|| {
+                        ContractError::new(format!("fixed {name} without a size"))
+                    })?;
+                    let size = usize::try_from(size)
+                        .map_err(|_| ContractError::new("a fixed too large"))?;
                     Ok(declare(Schema::Fixed { name, size }, named))
                 }
                 "array" => {
                     let items = object
                         .get("items")
-                        .ok_or_else(|| "an array without items".to_string())?;
+                        .ok_or_else(|| ContractError::new("an array without items"))?;
                     Ok(Schema::Array(Box::new(node(items, namespace, named)?)))
                 }
                 "map" => {
                     let values = object
                         .get("values")
-                        .ok_or_else(|| "a map without values".to_string())?;
+                        .ok_or_else(|| ContractError::new("a map without values"))?;
                     Ok(Schema::Map(Box::new(node(values, namespace, named)?)))
                 }
                 other => primitive_or_reference(other, namespace, named),
             }
         }
-        _ => Err("a schema that is neither a name, an object nor a union".to_string()),
+        _ => Err(ContractError::new(
+            "a schema that is neither a name, an object nor a union",
+        )),
     }
 }
 
@@ -157,28 +159,25 @@ fn record(
     object: &serde_json::Map<String, Value>,
     namespace: Option<&str>,
     named: &mut HashMap<String, Schema>,
-) -> Result<Schema, String> {
+) -> Result<Schema, ContractError> {
     let name = full_name(object, namespace)?;
-    let own_namespace = name.rsplit_once('.').map(|(ns, _)| ns.to_string());
     let declared = object
         .get("fields")
         .and_then(Value::as_array)
-        .ok_or_else(|| format!("record {name} without fields"))?;
+        .ok_or_else(|| ContractError::new(format!("record {name} without fields")))?;
     // Declared before its fields are read, so a field may refer back to it.
     named.insert(name.clone(), Schema::Reference(name.clone()));
+    let own_namespace = name.rsplit_once('.').map(|(namespace, _)| namespace);
     let mut fields = Vec::with_capacity(declared.len());
     for field in declared {
         let field_name = field
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("a field of {name} without a name"))?;
-        let kind = field
-            .get("type")
-            .ok_or_else(|| format!("field {field_name} of {name} without a type"))?;
-        fields.push((
-            field_name.to_string(),
-            node(kind, own_namespace.as_deref(), named)?,
-        ));
+            .ok_or_else(|| ContractError::new(format!("a field of {name} without a name")))?;
+        let kind = field.get("type").ok_or_else(|| {
+            ContractError::new(format!("field {field_name} of {name} without a type"))
+        })?;
+        fields.push((field_name.to_string(), node(kind, own_namespace, named)?));
     }
     Ok(declare(Schema::Record { name, fields }, named))
 }
@@ -193,11 +192,11 @@ fn declare(schema: Schema, named: &mut HashMap<String, Schema>) -> Schema {
 fn full_name(
     object: &serde_json::Map<String, Value>,
     namespace: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, ContractError> {
     let name = object
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| "a named type without a name".to_string())?;
+        .ok_or_else(|| ContractError::new("a named type without a name"))?;
     if name.contains('.') {
         return Ok(name.to_string());
     }
@@ -216,7 +215,7 @@ fn primitive_or_reference(
     name: &str,
     namespace: Option<&str>,
     named: &HashMap<String, Schema>,
-) -> Result<Schema, String> {
+) -> Result<Schema, ContractError> {
     Ok(match name {
         "null" => Schema::Null,
         "boolean" => Schema::Boolean,
@@ -234,7 +233,9 @@ fn primitive_or_reference(
                 _ => other.to_string(),
             };
             if !named.contains_key(&qualified) {
-                return Err(format!("{other:?} is not a type this schema declares"));
+                return Err(ContractError::new(format!(
+                    "{other:?} is not a type this schema declares"
+                )));
             }
             Schema::Reference(qualified)
         }
@@ -267,7 +268,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_schema_reads_with_its_named_types_and_namespaces() {
-        let parsed = Parsed::parse(ORDER).expect("parse");
+        let parsed = Parsed::parse(ORDER).expect("the order schema should parse");
         assert_eq!(parsed.root.name(), Some("com.example.Order"));
         assert!(parsed.named.contains_key("com.example.Status"));
         assert!(parsed.named.contains_key("com.example.Line"));
@@ -289,10 +290,14 @@ pub(crate) mod tests {
             ])
         );
         let reference = Schema::Reference("com.example.Order".into());
-        let resolved = parsed.resolve(&reference).expect("resolve");
+        let resolved = parsed
+            .resolve(&reference)
+            .expect("a declared name should resolve");
         assert_eq!(resolved.name(), Some("com.example.Order"));
         assert_eq!(
-            Parsed::parse(r#""string""#).expect("primitive").root,
+            Parsed::parse(r#""string""#)
+                .expect("a primitive should parse")
+                .root,
             Schema::String
         );
     }
@@ -320,7 +325,7 @@ pub(crate) mod tests {
         assert!(Parsed::parse(r#"{"type":"array"}"#).is_err(), "no items");
         assert!(Parsed::parse(r#"{"name":"x"}"#).is_err(), "no type");
         assert!(Parsed::parse("7").is_err(), "a number");
-        let parsed = Parsed::parse(r#""int""#).expect("int");
+        let parsed = Parsed::parse(r#""int""#).expect("int should parse");
         assert!(parsed.resolve(&Schema::Reference("X".into())).is_err());
     }
 }
