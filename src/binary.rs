@@ -65,9 +65,13 @@ impl<'a> Datum<'a> for Cursor<'a> {
         taken(self, length, "bytes")
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the walk places the refusal at its field; where inside the string the bytes \
+                  went wrong is left out"
+    )]
     fn string(&mut self) -> Result<&'a str, ContractError> {
-        std::str::from_utf8(self.bytes()?)
-            .map_err(|_| ContractError::new("a string that is not UTF-8"))
+        str::from_utf8(self.bytes()?).map_err(|_| ContractError::new("a string that is not UTF-8"))
     }
 
     fn walk(
@@ -101,18 +105,19 @@ fn walk_at(
     let at = |error: ContractError| placed(error, place);
     let said = |message: String| placed(ContractError::new(message), place);
     depth::within(depth, "an Avro datum").map_err(|deep| said(deep.message))?;
-    let deeper = depth + 1;
+    // At most one past the cap `within` has just held `depth` to.
+    let deeper = depth.saturating_add(1);
     match parsed.resolve(schema).map_err(at)? {
         Schema::Null => Ok(()),
-        Schema::Boolean => match taken(reader, 1, "a boolean").map_err(at)?[0] {
+        Schema::Boolean => match byte(reader, "a boolean").map_err(at)? {
             0 | 1 => Ok(()),
             other => Err(said(format!("a boolean that is {other}"))),
         },
         Schema::Int => {
             let value = reader.long().map_err(at)?;
             i32::try_from(value)
-                .map(|_| ())
-                .map_err(|_| said(format!("an int that is {value}")))
+                .is_ok()
+                .ok_or_else(|| said(format!("an int that is {value}")))
         }
         Schema::Long => reader.long().map(|_| ()).map_err(at),
         Schema::Float => taken(reader, 4, "a float").map(|_| ()).map_err(at),
@@ -170,19 +175,35 @@ fn zero_width(schema: &Schema, parsed: &Parsed, depth: usize) -> bool {
         Ok(Schema::Fixed { size, .. }) => *size == 0,
         Ok(Schema::Record { fields, .. }) => fields
             .iter()
-            .all(|(_, field)| zero_width(field, parsed, depth + 1)),
+            .all(|(_, field)| zero_width(field, parsed, depth.saturating_add(1))),
         _ => false,
     }
 }
 
 /// The next `count` bytes, `what` naming them when they are not there.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "codec's refusal counts the bytes; the Party is told which Avro value ran out"
+)]
 fn taken<'a>(reader: &mut Cursor<'a>, count: usize, what: &str) -> Result<&'a [u8], ContractError> {
     reader
         .take(count)
         .map_err(|_| ContractError::new(format!("{what} runs past the end")))
 }
 
+/// The next byte, `what` naming it when it is not there.
+fn byte(reader: &mut Cursor<'_>, what: &str) -> Result<u8, ContractError> {
+    match *taken(reader, 1, what)? {
+        [byte] => Ok(byte),
+        _ => Err(ContractError::new(format!("{what} runs past the end"))),
+    }
+}
+
 /// A length, non-negative.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the long did not fit, which the refusal says"
+)]
 fn length(reader: &mut Cursor<'_>, what: &str) -> Result<usize, ContractError> {
     let value = reader.long()?;
     usize::try_from(value).map_err(|_| ContractError::new(format!("{what} with a negative length")))
@@ -224,7 +245,7 @@ fn blocks<'a>(
         }
         for _ in 0..count {
             item(reader, ordinal)?;
-            ordinal += 1;
+            ordinal = ordinal.saturating_add(1);
         }
     }
 }
@@ -238,7 +259,7 @@ pub fn encode_long(value: i64) -> Vec<u8> {
 /// `bytes` with their length before them.
 #[must_use]
 pub fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(varint::MAX_LENGTH + bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(varint::MAX_LENGTH));
     bytes_into(&mut out, bytes);
     out
 }
@@ -263,6 +284,13 @@ pub(crate) fn bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
 /// A count of bytes or items as the long Avro writes it before them: what
 /// memory holds is at most `isize::MAX`, which a long holds, so this never
 /// saturates a count it could not write.
+///
+/// # Panics
+/// Never on a target Xmip builds for: a `usize` there is at most 64 bits.
+#[expect(
+    clippy::expect_used,
+    reason = "a count in memory is at most isize::MAX, which an i64 holds on every target"
+)]
 pub(crate) fn counted(count: usize) -> i64 {
     i64::try_from(count).expect("a count in memory should fit an Avro long")
 }

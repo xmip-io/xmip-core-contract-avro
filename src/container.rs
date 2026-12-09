@@ -74,8 +74,7 @@ pub fn read_header(bytes: &[u8]) -> Result<Header<'_>, ContractError> {
     }
     let schema_json =
         schema_json.ok_or_else(|| ContractError::new("no avro.schema in the metadata"))?;
-    let at = MAGIC.len() + reader.position();
-    let (sync, _) = reader
+    let (sync, body) = reader
         .remaining()
         .split_first_chunk::<16>()
         .ok_or_else(|| ContractError::new("the sync marker runs past the end"))?;
@@ -83,7 +82,8 @@ pub fn read_header(bytes: &[u8]) -> Result<Header<'_>, ContractError> {
         schema_json,
         codec,
         sync: *sync,
-        body_at: at + sync.len(),
+        // The body is what `bytes` ends with, so its length places it.
+        body_at: bytes.len().saturating_sub(body.len()),
     })
 }
 
@@ -111,7 +111,7 @@ pub fn validate(bytes: &[u8]) -> (Option<Parsed>, Vec<ValidationIssue>) {
     let mut label = String::new();
     let mut block = 0usize;
     while !rest.is_empty() {
-        block += 1;
+        block = block.saturating_add(1);
         label.clear();
         label.push_str("block ");
         label.push_str(block.format_into(&mut NumBuffer::new()));
@@ -127,6 +127,10 @@ pub fn validate(bytes: &[u8]) -> (Option<Parsed>, Vec<ValidationIssue>) {
 
 /// One block: its count, its size, its datums walked exactly, its sync.
 /// Answers the bytes after it.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the long did not fit, which the refusal says"
+)]
 fn one_block<'a>(
     bytes: &'a [u8],
     sync: &[u8; 16],
@@ -172,7 +176,7 @@ pub fn write(schema_json: &str, datums: &[impl AsRef<[u8]>]) -> Vec<u8> {
     // the magic, the metadata's keys, counts and lengths, and two markers.
     const FRAME: usize = 128;
     let size: usize = datums.iter().map(|datum| datum.as_ref().len()).sum();
-    let mut out = Vec::with_capacity(FRAME + schema_json.len() + size);
+    let mut out = Vec::with_capacity(FRAME.saturating_add(schema_json.len()).saturating_add(size));
     out.extend_from_slice(&MAGIC);
     long_into(&mut out, 2);
     bytes_into(&mut out, b"avro.schema");

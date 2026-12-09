@@ -130,6 +130,11 @@ fn node(
                     let size = object.get("size").and_then(Value::as_u64).ok_or_else(|| {
                         ContractError::new(format!("fixed {name} without a size"))
                     })?;
+                    #[expect(
+                        clippy::map_err_ignore,
+                        reason = "a TryFromIntError says only that the size did not fit, which \
+                                  the refusal says"
+                    )]
                     let size = usize::try_from(size)
                         .map_err(|_| ContractError::new("a fixed too large"))?;
                     Ok(declare(Schema::Fixed { name, size }, named))
@@ -184,7 +189,14 @@ fn record(
 
 fn declare(schema: Schema, named: &mut HashMap<String, Schema>) -> Schema {
     if let Some(name) = schema.name() {
-        named.insert(name.to_string(), schema.clone());
+        // A record's name went in before its fields were read: its key is
+        // kept and only what it names is replaced.
+        match named.get_mut(name) {
+            Some(declared) => *declared = schema.clone(),
+            None => {
+                named.insert(name.to_string(), schema.clone());
+            }
+        }
     }
     schema
 }
@@ -247,7 +259,7 @@ pub(crate) mod tests {
     use super::*;
     use std::assert_matches;
 
-    pub const ORDER: &str = r#"{
+    pub(crate) const ORDER: &str = r#"{
         "type": "record", "name": "Order", "namespace": "com.example",
         "fields": [
             {"name": "id", "type": "long"},

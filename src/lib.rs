@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A Party's Stream is read here, so no count or index taken from it wraps or
+// panics; the tests' own made-up input is left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The Apache Avro content contract — a technology of `xmip-core-contract`.
 //!
