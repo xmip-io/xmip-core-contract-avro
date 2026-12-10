@@ -15,6 +15,7 @@
 
 use codec::cursor::Cursor;
 use codec::{depth, varint};
+use contract::ContractError;
 
 use crate::schema::{Parsed, Schema};
 use contract::place::Place;
@@ -25,47 +26,69 @@ pub trait Datum<'a> {
     ///
     /// # Errors
     /// A varint that does not terminate within ten bytes, or the end.
-    fn long(&mut self) -> Result<i64, String>;
+    fn long(&mut self) -> Result<i64, ContractError>;
 
     /// Length-prefixed bytes.
     ///
     /// # Errors
     /// A negative length, or one past the end.
-    fn bytes(&mut self) -> Result<&'a [u8], String>;
+    fn bytes(&mut self) -> Result<&'a [u8], ContractError>;
 
     /// A length-prefixed UTF-8 string.
     ///
     /// # Errors
     /// As [`Datum::bytes`], or bytes that are not UTF-8.
-    fn string(&mut self) -> Result<&'a str, String>;
+    fn string(&mut self) -> Result<&'a str, ContractError>;
 
     /// Walk one datum of `schema` at `place`, saying where it stopped being
     /// one. The place is spelled only then.
     ///
     /// # Errors
     /// The first departure, with the path to it.
-    fn walk(&mut self, schema: &Schema, parsed: &Parsed, place: &Place<'_>) -> Result<(), String>;
+    fn walk(
+        &mut self,
+        schema: &Schema,
+        parsed: &Parsed,
+        place: &Place<'_>,
+    ) -> Result<(), ContractError>;
 }
 
 impl<'a> Datum<'a> for Cursor<'a> {
-    fn long(&mut self) -> Result<i64, String> {
+    fn long(&mut self) -> Result<i64, ContractError> {
         self.varint()
             .map(varint::unzigzag)
-            .map_err(|error| error.message)
+            .map_err(|error| ContractError::new(error.message))
     }
 
-    fn bytes(&mut self) -> Result<&'a [u8], String> {
+    fn bytes(&mut self) -> Result<&'a [u8], ContractError> {
         let length = length(self, "bytes")?;
         taken(self, length, "bytes")
     }
 
-    fn string(&mut self) -> Result<&'a str, String> {
-        std::str::from_utf8(self.bytes()?).map_err(|_| "a string that is not UTF-8".to_string())
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the walk places the refusal at its field; where inside the string the bytes \
+                  went wrong is left out"
+    )]
+    fn string(&mut self) -> Result<&'a str, ContractError> {
+        str::from_utf8(self.bytes()?).map_err(|_| ContractError::new("a string that is not UTF-8"))
     }
 
-    fn walk(&mut self, schema: &Schema, parsed: &Parsed, place: &Place<'_>) -> Result<(), String> {
+    fn walk(
+        &mut self,
+        schema: &Schema,
+        parsed: &Parsed,
+        place: &Place<'_>,
+    ) -> Result<(), ContractError> {
         walk_at(self, schema, parsed, place, 0)
     }
+}
+
+/// `error` said where it was met: ` at order.lines[2]` after its message.
+fn placed(mut error: ContractError, place: &Place<'_>) -> ContractError {
+    error.message.push_str(" at ");
+    error.message.push_str(&place.dotted());
+    error
 }
 
 /// [`Datum::walk`] at `depth` levels down: a record's field, a union's
@@ -78,21 +101,23 @@ fn walk_at(
     parsed: &Parsed,
     place: &Place<'_>,
     depth: usize,
-) -> Result<(), String> {
-    let at = |message: String| format!("{message} at {}", place.dotted());
-    depth::within(depth, "an Avro datum").map_err(|e| at(e.message))?;
-    let deeper = depth + 1;
+) -> Result<(), ContractError> {
+    let at = |error: ContractError| placed(error, place);
+    let said = |message: String| placed(ContractError::new(message), place);
+    depth::within(depth, "an Avro datum").map_err(|deep| said(deep.message))?;
+    // At most one past the cap `within` has just held `depth` to.
+    let deeper = depth.saturating_add(1);
     match parsed.resolve(schema).map_err(at)? {
         Schema::Null => Ok(()),
-        Schema::Boolean => match taken(reader, 1, "a boolean").map_err(at)?[0] {
+        Schema::Boolean => match byte(reader, "a boolean").map_err(at)? {
             0 | 1 => Ok(()),
-            other => Err(at(format!("a boolean that is {other}"))),
+            other => Err(said(format!("a boolean that is {other}"))),
         },
         Schema::Int => {
             let value = reader.long().map_err(at)?;
             i32::try_from(value)
-                .map(|_| ())
-                .map_err(|_| at(format!("an int that is {value}")))
+                .is_ok()
+                .ok_or_else(|| said(format!("an int that is {value}")))
         }
         Schema::Long => reader.long().map(|_| ()).map_err(at),
         Schema::Float => taken(reader, 4, "a float").map(|_| ()).map_err(at),
@@ -102,10 +127,9 @@ fn walk_at(
         Schema::Fixed { size, .. } => taken(reader, *size, "a fixed").map(|_| ()).map_err(at),
         Schema::Enum { symbols, .. } => {
             let index = reader.long().map_err(at)?;
-            if index < 0 || usize::try_from(index).unwrap_or(usize::MAX) >= *symbols {
-                return Err(at(format!("an enum index {index} of {symbols} symbols")));
-            }
-            Ok(())
+            usize::try_from(index)
+                .is_ok_and(|index| index < *symbols)
+                .ok_or_else(|| said(format!("an enum index {index} of {symbols} symbols")))
         }
         Schema::Record { fields, .. } => {
             for (name, field) in fields {
@@ -118,7 +142,7 @@ fn walk_at(
             let (chosen, branch) = usize::try_from(index)
                 .ok()
                 .and_then(|i| Some((i, branches.get(i)?)))
-                .ok_or_else(|| at(format!("a union branch {index} of {}", branches.len())))?;
+                .ok_or_else(|| said(format!("a union branch {index} of {}", branches.len())))?;
             walk_at(reader, branch, parsed, &place.index(chosen), deeper)
         }
         Schema::Array(items) => {
@@ -128,12 +152,12 @@ fn walk_at(
             })
         }
         Schema::Map(values) => blocks(reader, place, false, |reader, ordinal| {
-            let key = reader
-                .string()
-                .map_err(|m| format!("{m} at {} key {ordinal}", place.dotted()))?;
+            let key = reader.string().map_err(|error| {
+                ContractError::new(format!("{error} at {} key {ordinal}", place.dotted()))
+            })?;
             walk_at(reader, values, parsed, &place.entry(key), deeper)
         }),
-        Schema::Reference(_) => Err(at("a reference to a reference".to_string())),
+        Schema::Reference(_) => Err(said("a reference to a reference".to_string())),
     }
 }
 
@@ -151,22 +175,38 @@ fn zero_width(schema: &Schema, parsed: &Parsed, depth: usize) -> bool {
         Ok(Schema::Fixed { size, .. }) => *size == 0,
         Ok(Schema::Record { fields, .. }) => fields
             .iter()
-            .all(|(_, field)| zero_width(field, parsed, depth + 1)),
+            .all(|(_, field)| zero_width(field, parsed, depth.saturating_add(1))),
         _ => false,
     }
 }
 
 /// The next `count` bytes, `what` naming them when they are not there.
-fn taken<'a>(reader: &mut Cursor<'a>, count: usize, what: &str) -> Result<&'a [u8], String> {
+#[expect(
+    clippy::map_err_ignore,
+    reason = "codec's refusal counts the bytes; the Party is told which Avro value ran out"
+)]
+fn taken<'a>(reader: &mut Cursor<'a>, count: usize, what: &str) -> Result<&'a [u8], ContractError> {
     reader
         .take(count)
-        .map_err(|_| format!("{what} runs past the end"))
+        .map_err(|_| ContractError::new(format!("{what} runs past the end")))
+}
+
+/// The next byte, `what` naming it when it is not there.
+fn byte(reader: &mut Cursor<'_>, what: &str) -> Result<u8, ContractError> {
+    match *taken(reader, 1, what)? {
+        [byte] => Ok(byte),
+        _ => Err(ContractError::new(format!("{what} runs past the end"))),
+    }
 }
 
 /// A length, non-negative.
-fn length(reader: &mut Cursor<'_>, what: &str) -> Result<usize, String> {
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the long did not fit, which the refusal says"
+)]
+fn length(reader: &mut Cursor<'_>, what: &str) -> Result<usize, ContractError> {
     let value = reader.long()?;
-    usize::try_from(value).map_err(|_| format!("{what} with a negative length"))
+    usize::try_from(value).map_err(|_| ContractError::new(format!("{what} with a negative length")))
 }
 
 /// Block-encoded items: a count, optionally negative with a byte size after
@@ -180,34 +220,32 @@ fn blocks<'a>(
     reader: &mut Cursor<'a>,
     place: &Place<'_>,
     empty: bool,
-    mut item: impl FnMut(&mut Cursor<'a>, usize) -> Result<(), String>,
-) -> Result<(), String> {
+    mut item: impl FnMut(&mut Cursor<'a>, usize) -> Result<(), ContractError>,
+) -> Result<(), ContractError> {
+    let at = |error: ContractError| placed(error, place);
     let mut ordinal = 0usize;
     loop {
-        let at = |m: String| format!("{m} at {}", place.dotted());
         let count = reader.long().map_err(at)?;
         if count == 0 {
             return Ok(());
         }
-        let count = if count < 0 {
+        if count < 0 {
             length(reader, "a block").map_err(at)?;
-            count.unsigned_abs()
-        } else {
-            count.unsigned_abs()
-        };
+        }
+        let count = count.unsigned_abs();
         if empty {
             let remaining = reader.remaining().len();
-            if count > u64::try_from(remaining).unwrap_or(u64::MAX) {
-                return Err(at(format!(
+            if u64::try_from(remaining).is_ok_and(|remaining| count > remaining) {
+                return Err(at(ContractError::new(format!(
                     "a block of {count} items that take no bytes, where {remaining} bytes remain"
-                )));
+                ))));
             }
             ordinal = ordinal.saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
             continue;
         }
         for _ in 0..count {
             item(reader, ordinal)?;
-            ordinal += 1;
+            ordinal = ordinal.saturating_add(1);
         }
     }
 }
@@ -221,8 +259,8 @@ pub fn encode_long(value: i64) -> Vec<u8> {
 /// `bytes` with their length before them.
 #[must_use]
 pub fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = encode_long(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
-    out.extend_from_slice(bytes);
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(varint::MAX_LENGTH));
+    bytes_into(&mut out, bytes);
     out
 }
 
@@ -230,6 +268,31 @@ pub fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn encode_string(text: &str) -> Vec<u8> {
     encode_bytes(text.as_bytes())
+}
+
+/// `value` as a zig-zag varint, after what `out` holds.
+pub(crate) fn long_into(out: &mut Vec<u8>, value: i64) {
+    varint::encode_into(out, varint::zigzag(value));
+}
+
+/// `bytes` with their length before them, after what `out` holds.
+pub(crate) fn bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
+    long_into(out, counted(bytes.len()));
+    out.extend_from_slice(bytes);
+}
+
+/// A count of bytes or items as the long Avro writes it before them: what
+/// memory holds is at most `isize::MAX`, which a long holds, so this never
+/// saturates a count it could not write.
+///
+/// # Panics
+/// Never on a target Xmip builds for: a `usize` there is at most 64 bits.
+#[expect(
+    clippy::expect_used,
+    reason = "a count in memory is at most isize::MAX, which an i64 holds on every target"
+)]
+pub(crate) fn counted(count: usize) -> i64 {
+    i64::try_from(count).expect("a count in memory should fit an Avro long")
 }
 
 #[cfg(test)]
@@ -241,7 +304,11 @@ mod tests {
         for value in [0, -1, 1, -2, 2, 63, -64, 64, 300, i64::MAX, i64::MIN] {
             let bytes = encode_long(value);
             let mut reader = Cursor::new(&bytes);
-            assert_eq!(reader.long().expect("long"), value, "{value}");
+            assert_eq!(
+                reader.long().expect("an encoded long should read back"),
+                value,
+                "{value}"
+            );
             assert!(reader.is_empty());
         }
         assert_eq!(encode_long(-1), [1]);
@@ -253,7 +320,8 @@ mod tests {
 
     #[test]
     fn a_datum_is_walked_by_its_schema_and_departures_are_placed() {
-        let parsed = Parsed::parse(crate::schema::tests::ORDER).expect("schema");
+        let parsed =
+            Parsed::parse(crate::schema::tests::ORDER).expect("the order schema should parse");
         let root = Place::Root;
         let order = root.field("order");
         let mut datum = encode_long(4711);
@@ -276,7 +344,9 @@ mod tests {
         datum.extend([0u8; 16]); // hash
         datum.extend(encode_long(0)); // parent: null
         let mut reader = Cursor::new(&datum);
-        reader.walk(&parsed.root, &parsed, &order).expect("sound");
+        reader
+            .walk(&parsed.root, &parsed, &order)
+            .expect("the order should be sound");
         assert!(reader.is_empty());
         assert_eq!(reader.position(), datum.len());
 
@@ -284,35 +354,43 @@ mod tests {
         bad_enum[encode_long(4711).len() + encode_string("party-x").len()] = encode_long(2)[0];
         let error = Cursor::new(&bad_enum)
             .walk(&parsed.root, &parsed, &order)
-            .expect_err("enum");
-        assert_eq!(error, "an enum index 2 of 2 symbols at order.status");
+            .expect_err("an enum index past its symbols should be refused");
+        assert_eq!(
+            error.message,
+            "an enum index 2 of 2 symbols at order.status"
+        );
 
         let short = &datum[..datum.len() - 1];
         let error = Cursor::new(short)
             .walk(&parsed.root, &parsed, &order)
-            .expect_err("short");
-        assert!(error.ends_with("at order.parent"), "{error}");
+            .expect_err("a datum cut short should be refused");
+        assert!(error.message.ends_with("at order.parent"), "{error}");
 
         let mut bad_string = datum.clone();
         bad_string[encode_long(4711).len() + 1] = 0xff;
         let error = Cursor::new(&bad_string)
             .walk(&parsed.root, &parsed, &order)
-            .expect_err("utf-8");
-        assert_eq!(error, "a string that is not UTF-8 at order.customer");
+            .expect_err("a string that is not UTF-8 should be refused");
+        assert_eq!(
+            error.message,
+            "a string that is not UTF-8 at order.customer"
+        );
     }
 
     #[test]
     fn a_datum_nested_past_the_cap_is_refused_before_the_stack_is() {
         let list = r#"{"type":"record","name":"Node","fields":
             [{"name":"next","type":["null","Node"]}]}"#;
-        let parsed = Parsed::parse(list).expect("schema");
+        let parsed = Parsed::parse(list).expect("the list schema should parse");
         let mut hostile = vec![2u8; 100_000];
         hostile.push(0);
         let error = Cursor::new(&hostile)
             .walk(&parsed.root, &parsed, &Place::Root)
-            .expect_err("too deep");
+            .expect_err("a datum past the depth cap should be refused");
         assert!(
-            error.contains("an Avro datum nests past the 64 levels"),
+            error
+                .message
+                .contains("an Avro datum nests past the 64 levels"),
             "{error}"
         );
         let mut honest = vec![2u8; 10];
@@ -320,7 +398,7 @@ mod tests {
         let mut reader = Cursor::new(&honest);
         reader
             .walk(&parsed.root, &parsed, &Place::Root)
-            .expect("ten deep");
+            .expect("a datum ten deep should be walked");
         assert!(reader.is_empty());
     }
 
@@ -328,7 +406,7 @@ mod tests {
     fn a_count_of_items_that_take_no_bytes_is_held_to_the_bytes_left() {
         for items in [r#""null""#, r#"{"type":"record","name":"E","fields":[]}"#] {
             let schema = format!(r#"{{"type":"array","items":{items}}}"#);
-            let parsed = Parsed::parse(&schema).expect("schema");
+            let parsed = Parsed::parse(&schema).expect("the array schema should parse");
             for count in [i64::MAX, -i64::MAX, 1 << 40] {
                 let mut hostile = encode_long(count);
                 if count < 0 {
@@ -337,26 +415,26 @@ mod tests {
                 hostile.extend(encode_long(0));
                 let error = Cursor::new(&hostile)
                     .walk(&parsed.root, &parsed, &Place::Root)
-                    .expect_err("refused");
-                assert!(error.contains("take no bytes"), "{error}");
+                    .expect_err("a count past the bytes left should be refused");
+                assert!(error.message.contains("take no bytes"), "{error}");
             }
             let mut fits = encode_long(2);
             fits.extend([0, 0]);
             let mut reader = Cursor::new(&fits);
             reader
                 .walk(&parsed.root, &parsed, &Place::Root)
-                .expect("two");
+                .expect("two items that take no bytes should be walked");
             assert_eq!(reader.remaining(), [0], "the end count is read once");
         }
     }
 
     #[test]
     fn primitives_are_held_to_their_widths() {
-        let parsed = Parsed::parse(r#""int""#).expect("int");
+        let parsed = Parsed::parse(r#""int""#).expect("int should parse");
         let too_wide = encode_long(i64::from(i32::MAX) + 1);
         let mut reader = Cursor::new(&too_wide);
         assert!(reader.walk(&parsed.root, &parsed, &Place::Root).is_err());
-        let parsed = Parsed::parse(r#""boolean""#).expect("boolean");
+        let parsed = Parsed::parse(r#""boolean""#).expect("boolean should parse");
         assert!(
             Cursor::new(&[2])
                 .walk(&parsed.root, &parsed, &Place::Root)
@@ -367,13 +445,13 @@ mod tests {
                 .walk(&parsed.root, &parsed, &Place::Root)
                 .is_ok()
         );
-        let parsed = Parsed::parse(r#""double""#).expect("double");
+        let parsed = Parsed::parse(r#""double""#).expect("double should parse");
         assert!(
             Cursor::new(&[0; 7])
                 .walk(&parsed.root, &parsed, &Place::Root)
                 .is_err()
         );
-        let parsed = Parsed::parse(r#"["null","int"]"#).expect("union");
+        let parsed = Parsed::parse(r#"["null","int"]"#).expect("a union should parse");
         assert!(
             Cursor::new(&encode_long(2))
                 .walk(&parsed.root, &parsed, &Place::Root)
@@ -384,7 +462,7 @@ mod tests {
                 .walk(&parsed.root, &parsed, &Place::Root)
                 .is_ok()
         );
-        let parsed = Parsed::parse(r#""bytes""#).expect("bytes");
+        let parsed = Parsed::parse(r#""bytes""#).expect("bytes should parse");
         assert!(
             Cursor::new(&encode_long(-3))
                 .walk(&parsed.root, &parsed, &Place::Root)
