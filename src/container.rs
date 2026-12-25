@@ -152,7 +152,13 @@ fn one_block<'a>(
     let root = Place::Root;
     let datum = root.field(label);
     for ordinal in 1..=count {
+        let before = datums.remaining().len();
         datums.walk(&parsed.root, parsed, &datum.index(ordinal))?;
+        // A successful datum consuming no bytes has a fixed, empty
+        // representation. Repeating it cannot inspect any further data.
+        if datums.remaining().len() == before {
+            break;
+        }
     }
     if !datums.is_empty() {
         return Err(ContractError::new(format!(
@@ -214,6 +220,21 @@ mod tests {
         let mut datum = encode_long(n);
         datum.extend(encode_string(s));
         datum
+    }
+
+    #[test]
+    fn a_zero_width_block_is_checked_once_regardless_of_count() {
+        let parsed = Parsed::parse(r#""null""#).expect("schema");
+        let mut block = Vec::new();
+        long_into(&mut block, i64::MAX);
+        long_into(&mut block, 0);
+        block.extend([0; 16]);
+        assert_eq!(
+            one_block(&block, &[0; 16], &parsed, "null")
+                .expect("block")
+                .len(),
+            0
+        );
     }
 
     #[test]
