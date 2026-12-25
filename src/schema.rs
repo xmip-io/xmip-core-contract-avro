@@ -68,7 +68,7 @@ impl Parsed {
     /// Not JSON, or JSON that is not a schema: an unknown type name, a record
     /// without fields, a union inside a union.
     pub fn parse(json: &str) -> Result<Self, ContractError> {
-        let value: Value = serde_json::from_str(json)
+        let value: Value = contract::document::json(json.as_bytes())
             .map_err(|error| ContractError::new(format!("not JSON: {error}")))?;
         let mut named = HashMap::new();
         let root = node(&value, None, &mut named)?;
@@ -173,12 +173,18 @@ fn record(
     // Declared before its fields are read, so a field may refer back to it.
     named.insert(name.clone(), Schema::Reference(name.clone()));
     let own_namespace = name.rsplit_once('.').map(|(namespace, _)| namespace);
+    let mut field_names = std::collections::HashSet::with_capacity(declared.len());
     let mut fields = Vec::with_capacity(declared.len());
     for field in declared {
         let field_name = field
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| ContractError::new(format!("a field of {name} without a name")))?;
+        if !field_names.insert(field_name) {
+            return Err(ContractError::new(format!(
+                "duplicate field in record {name}"
+            )));
+        }
         let kind = field.get("type").ok_or_else(|| {
             ContractError::new(format!("field {field_name} of {name} without a type"))
         })?;
