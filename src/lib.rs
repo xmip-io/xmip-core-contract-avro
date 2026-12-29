@@ -94,7 +94,7 @@ fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
         id: ContractId(id),
         version: "1".to_string(),
-        representation: "application/avro".to_string(),
+        representation: codec::mime::AVRO.to_string(),
     }
 }
 
@@ -109,7 +109,7 @@ impl Contract for Avro {
             .media_type()
             .map(contract::media::essence)
             .is_some_and(|essence| {
-                essence.eq_ignore_ascii_case("application/avro")
+                essence.eq_ignore_ascii_case(codec::mime::AVRO)
                     || essence.eq_ignore_ascii_case("avro/binary")
             })
         {
@@ -184,7 +184,7 @@ mod tests {
     }
 
     fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> Stream {
-        Stream::new(StreamId::new(1), bytes, media_type.map(str::to_string))
+        Stream::new(StreamId::new(1), bytes, media_type.map(xcore::Word::given))
     }
 
     #[test]
