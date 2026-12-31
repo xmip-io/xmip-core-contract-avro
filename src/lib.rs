@@ -43,7 +43,7 @@ use contract::{
     ValidationResult,
 };
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -104,7 +104,7 @@ impl Contract for Avro {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         if stream
             .media_type()
             .map(contract::media::essence)
@@ -118,7 +118,7 @@ impl Contract for Avro {
         Ok(stream.load()?.starts_with(&container::MAGIC))
     }
 
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let (parsed, mut issues) = container::validate(stream.load()?);
         if let (Some(wanted), Some(parsed)) = (&self.full_name, parsed) {
             let actual = parsed.root.name().unwrap_or("an unnamed type");
@@ -172,7 +172,7 @@ impl ContractFactory for AvroFactory {
 mod tests {
     use super::*;
     use crate::binary::{encode_long, encode_string};
-    use xcore::StreamId;
+    use xcore::XmipStreamId;
 
     const PROBE: &str = r#"{"type":"record","name":"Probe","namespace":"xmip",
         "fields":[{"name":"n","type":"int"},{"name":"s","type":"string"}]}"#;
@@ -183,8 +183,12 @@ mod tests {
         container::write(PROBE, &[datum])
     }
 
-    fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> Stream {
-        Stream::new(StreamId::new(1), bytes, media_type.map(xcore::Word::given))
+    fn stream(bytes: Vec<u8>, media_type: Option<&str>) -> XmipStream {
+        XmipStream::new(
+            XmipStreamId::new(1),
+            bytes,
+            media_type.map(xcore::Word::given),
+        )
     }
 
     #[test]
